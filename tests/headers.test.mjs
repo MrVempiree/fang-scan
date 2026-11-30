@@ -152,6 +152,28 @@ test("X-XSS-Protection 1; mode=block warns as outdated, 0 passes", () => {
   assert.equal(finding(disabled, "xss-protection").status, "pass");
 });
 
+test("Permissions-Policy missing warns; wildcard warns; scoped passes", () => {
+  const missing = auditHeaders("Content-Type: text/html");
+  assert.equal(finding(missing, "permissions").status, "warn");
+
+  const wildcard = auditHeaders("Permissions-Policy: camera=*, microphone=()");
+  assert.equal(finding(wildcard, "permissions").status, "warn");
+
+  const scoped = auditHeaders("Permissions-Policy: camera=(), microphone=(), geolocation=()");
+  assert.equal(finding(scoped, "permissions").status, "pass");
+});
+
+test("Cache-Control missing warns; no-store passes; public warns", () => {
+  const missing = auditHeaders("Content-Type: text/html");
+  assert.equal(finding(missing, "cache").status, "warn");
+
+  const noStore = auditHeaders("Cache-Control: no-store");
+  assert.equal(finding(noStore, "cache").status, "pass");
+
+  const publicCache = auditHeaders("Cache-Control: public, max-age=3600");
+  assert.equal(finding(publicCache, "cache").status, "warn");
+});
+
 test("every finding carries a status, explanation and fix", () => {
   const result = auditHeaders(SAMPLE_WEAK);
   assert.equal(result.findings.length, 10);

@@ -43,7 +43,7 @@ You can also copy response headers from your browser's DevTools (Network tab →
 2. **Audit** — `auditHeaders` runs ten independent checks. Each returns a status (`pass`, `warn`, or `fail`), a severity, a plain-language explanation, and a concrete fix.
 3. **Score** — checks carry weights (CSP and HSTS weigh most). Pass earns full weight, warn earns half, fail earns none; the total is normalised to 0–100 and mapped to a grade: A ≥ 90, B ≥ 80, C ≥ 70, D ≥ 60, F below that. The cookie check only counts when `Set-Cookie` headers are present.
 
-The auditing logic is pure and exported from `app.js` (`parseHeaders`, `auditHeaders`, `gradeScore`), with the DOM wiring guarded behind `typeof document !== "undefined"` so the same module runs under Node for tests.
+The auditing logic is pure and exported from `app.js` (`parseHeaders`, `auditHeaders`, `gradeScore`, `computeScore`), with the DOM wiring guarded behind `typeof document !== "undefined"` so the same module runs under Node for tests.
 
 ## Tests
 
