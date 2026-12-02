@@ -87,10 +87,18 @@ function normalizeHeaders(input) {
   return headers;
 }
 
-/** First value of a header (case-insensitive), or undefined. */
+/** First value of a header (case-insensitive), or undefined. Kept for
+ * callers that need a single value; the checks below audit ALL values —
+ * a weak second copy of a header must not hide behind a strong first one. */
 export function getHeader(headers, name) {
   const values = headers[String(name).toLowerCase()];
   return values && values.length ? values[0] : undefined;
+}
+
+/** Every value of a header (case-insensitive), in order; [] when absent. */
+function allValues(headers, name) {
+  const values = headers[String(name).toLowerCase()];
+  return values && values.length ? values : [];
 }
 
 function joined(headers, name) {
@@ -135,37 +143,47 @@ function finding(id, header, title, weight, status, severity, explanation, fix, 
 
 function checkHsts(headers) {
   const fix = "Strict-Transport-Security: max-age=31536000; includeSubDomains";
-  const value = getHeader(headers, "strict-transport-security");
-  if (value === undefined) {
+  const values = allValues(headers, "strict-transport-security");
+  if (!values.length) {
     return finding("hsts", "Strict-Transport-Security", "HTTP Strict Transport Security", 15,
       "fail", "high",
       "Missing. Without HSTS, browsers may fall back to plain HTTP and a network attacker can strip TLS (SSL stripping) on the first visit.",
       fix, null);
   }
-  const match = value.match(/max-age\s*=\s*"?(\d+)"?/i);
-  const maxAge = match ? Number(match[1]) : null;
-  if (maxAge === null || maxAge === 0) {
-    return finding("hsts", "Strict-Transport-Security", "HTTP Strict Transport Security", 15,
-      "fail", "high",
-      "Present but max-age is missing or zero, so browsers will not enforce HTTPS.",
-      fix, value);
+  // All values are audited; the weakest one decides (a max-age=0 second
+  // header is still a misconfiguration worth reporting).
+  let worst = "pass";
+  let worstExplanation = "";
+  for (const value of values) {
+    const match = value.match(/max-age\s*=\s*"?(\d+)"?/i);
+    const maxAge = match ? Number(match[1]) : null;
+    if (maxAge === null || maxAge === 0) {
+      worst = "fail";
+      worstExplanation = "Present but max-age is missing or zero, so browsers will not enforce HTTPS.";
+      break;
+    }
+    if (maxAge < HSTS_MIN_MAX_AGE && worst !== "warn") {
+      worst = "warn";
+      worstExplanation = `max-age is ${maxAge}s — shorter than the recommended one year (${HSTS_MIN_MAX_AGE}s), so the protection lapses quickly for returning visitors.`;
+    }
+    if (!/includesubdomains/i.test(value) && worst === "pass") {
+      worst = "warn";
+      worstExplanation = "max-age is strong, but includeSubDomains is missing — subdomains can still be reached over plain HTTP.";
+    }
   }
-  if (maxAge < HSTS_MIN_MAX_AGE) {
+  if (worst === "pass") {
+    const value = values[0];
+    const match = value.match(/max-age\s*=\s*"?(\d+)"?/i);
+    const maxAge = match ? Number(match[1]) : null;
     return finding("hsts", "Strict-Transport-Security", "HTTP Strict Transport Security", 15,
-      "warn", "medium",
-      `max-age is ${maxAge}s — shorter than the recommended one year (${HSTS_MIN_MAX_AGE}s), so the protection lapses quickly for returning visitors.`,
-      fix, value);
-  }
-  if (!/includesubdomains/i.test(value)) {
-    return finding("hsts", "Strict-Transport-Security", "HTTP Strict Transport Security", 15,
-      "warn", "medium",
-      "max-age is strong, but includeSubDomains is missing — subdomains can still be reached over plain HTTP.",
+      "pass", "info",
+      `HTTPS is enforced for ${maxAge}s including subdomains${/preload/i.test(value) ? ", with preload" : ""}.`,
       fix, value);
   }
   return finding("hsts", "Strict-Transport-Security", "HTTP Strict Transport Security", 15,
-    "pass", "info",
-    `HTTPS is enforced for ${maxAge}s including subdomains${/preload/i.test(value) ? ", with preload" : ""}.`,
-    fix, value);
+    worst, worst === "fail" ? "high" : "medium",
+    worstExplanation,
+    fix, values.join(", "));
 }
 
 function parseCspDirectives(value) {
@@ -180,19 +198,26 @@ function parseCspDirectives(value) {
 
 function checkCsp(headers) {
   const fix = "Content-Security-Policy: default-src 'self'; object-src 'none'; base-uri 'self'";
-  const value = getHeader(headers, "content-security-policy");
-  if (value === undefined) {
+  const values = allValues(headers, "content-security-policy");
+  if (!values.length) {
     return finding("csp", "Content-Security-Policy", "Content Security Policy", 20,
       "fail", "high",
       "Missing. A CSP is the main defence-in-depth against cross-site scripting (XSS) and data injection — without one, any injected script runs with full page privileges.",
       fix, null);
   }
-  const directives = parseCspDirectives(value);
+  // Browsers enforce every CSP header, so all values are merged.
+  const directives = {};
+  for (const value of values) {
+    for (const [name, sources] of Object.entries(parseCspDirectives(value))) {
+      directives[name] = [...(directives[name] || []), ...sources];
+    }
+  }
+  const joinedValue = values.join("; ");
   const issues = [];
-  if (/'unsafe-inline'/i.test(value)) {
+  if (/'unsafe-inline'/i.test(joinedValue)) {
     issues.push("'unsafe-inline' allows inline scripts/styles, which largely defeats XSS protection");
   }
-  if (/'unsafe-eval'/i.test(value)) {
+  if (/'unsafe-eval'/i.test(joinedValue)) {
     issues.push("'unsafe-eval' allows eval() and similar string-to-code APIs");
   }
   const wildcardIn = Object.entries(directives)
@@ -201,98 +226,130 @@ function checkCsp(headers) {
   if (wildcardIn.length) {
     issues.push(`wildcard source (*) in ${wildcardIn.join(", ")} lets content load from anywhere`);
   }
+  // data:/blob: sources can smuggle attacker content into the page, and
+  // http: sources let a network attacker substitute content over cleartext.
+  const dangerousIn = Object.entries(directives)
+    .filter(([, sources]) => sources.some((s) => ["data:", "blob:", "http:"].includes(s.toLowerCase())))
+    .map(([name, sources]) => `${name} (${sources.filter((s) => ["data:", "blob:", "http:"].includes(s.toLowerCase())).join(", ")})`);
+  if (dangerousIn.length) {
+    issues.push(`dangerous source in ${dangerousIn.join(", ")} — data:/blob: can carry attacker content, http: is cleartext`);
+  }
   if (!directives["default-src"] && !directives["script-src"]) {
     issues.push("no default-src or script-src directive, so scripts are unrestricted by default");
+  }
+  if (!directives["base-uri"]) {
+    issues.push("no base-uri directive, so an injected <base> tag can redirect relative URLs");
+  } else if (directives["base-uri"].some((s) => s === "*" || s.toLowerCase() === "http:")) {
+    issues.push("base-uri allows * or http:, so an injected <base> tag can redirect relative URLs");
+  }
+  if (!directives["form-action"]) {
+    issues.push("no form-action directive, so forms may submit credentials to any origin");
+  } else if (directives["form-action"].some((s) => s === "*" || s.toLowerCase() === "http:")) {
+    issues.push("form-action allows * or http:, so forms may submit credentials anywhere");
   }
   if (issues.length) {
     return finding("csp", "Content-Security-Policy", "Content Security Policy", 20,
       "warn", "high",
       `Present but weakened: ${issues.join("; ")}.`,
-      fix, value);
+      fix, joinedValue);
   }
   return finding("csp", "Content-Security-Policy", "Content Security Policy", 20,
     "pass", "info",
-    "Present with no unsafe-inline, unsafe-eval or wildcard sources.",
-    fix, value);
+    "Present with no unsafe-inline, unsafe-eval, wildcard or data:/blob:/http: sources, and with base-uri and form-action set.",
+    fix, joinedValue);
 }
 
 function checkContentTypeOptions(headers) {
   const fix = "X-Content-Type-Options: nosniff";
-  const value = getHeader(headers, "x-content-type-options");
-  if (value === undefined) {
+  const values = allValues(headers, "x-content-type-options");
+  if (!values.length) {
     return finding("xcto", "X-Content-Type-Options", "MIME sniffing protection", 10,
       "fail", "medium",
       "Missing. Browsers may MIME-sniff responses away from the declared Content-Type, which can turn an uploaded file into executable script.",
       fix, null);
   }
-  if (value.trim().toLowerCase() === "nosniff") {
+  // Any value of nosniff protects the response; a second non-nosniff
+  // value does not weaken it.
+  if (values.some((v) => v.trim().toLowerCase() === "nosniff")) {
     return finding("xcto", "X-Content-Type-Options", "MIME sniffing protection", 10,
-      "pass", "info", "Set to nosniff — browsers must respect the declared Content-Type.", fix, value);
+      "pass", "info", "Set to nosniff — browsers must respect the declared Content-Type.", fix, values.join(", "));
   }
   return finding("xcto", "X-Content-Type-Options", "MIME sniffing protection", 10,
     "warn", "medium",
-    `Value "${value}" is not "nosniff", so browsers may ignore it.`,
-    fix, value);
+    `Value "${values.join(", ")}" is not "nosniff", so browsers may ignore it.`,
+    fix, values.join(", "));
 }
 
 function checkFrameProtection(headers) {
   const fix = "X-Frame-Options: DENY  (or CSP: frame-ancestors 'none')";
-  const csp = getHeader(headers, "content-security-policy");
-  if (csp && parseCspDirectives(csp)["frame-ancestors"]) {
-    return finding("frame", "X-Frame-Options / frame-ancestors", "Clickjacking protection", 10,
-      "pass", "info",
-      "CSP frame-ancestors controls who may embed this page, which supersedes X-Frame-Options in modern browsers.",
-      fix, `frame-ancestors ${parseCspDirectives(csp)["frame-ancestors"].join(" ")}`);
+  // All CSP values count: browsers enforce every policy, and a
+  // frame-ancestors of * is no protection at all.
+  const cspValues = allValues(headers, "content-security-policy");
+  for (const csp of cspValues) {
+    const ancestors = parseCspDirectives(csp)["frame-ancestors"];
+    if (ancestors && ancestors.length && !ancestors.some((s) => s === "*" || s.toLowerCase() === "http:")) {
+      return finding("frame", "X-Frame-Options / frame-ancestors", "Clickjacking protection", 10,
+        "pass", "info",
+        "CSP frame-ancestors controls who may embed this page, which supersedes X-Frame-Options in modern browsers.",
+        fix, `frame-ancestors ${ancestors.join(" ")}`);
+    }
   }
-  const value = getHeader(headers, "x-frame-options");
-  if (value === undefined) {
+  const values = allValues(headers, "x-frame-options");
+  if (!values.length) {
     return finding("frame", "X-Frame-Options / frame-ancestors", "Clickjacking protection", 10,
       "fail", "medium",
       "Neither X-Frame-Options nor CSP frame-ancestors is set, so any site can embed this page in a frame and attempt clickjacking.",
       fix, null);
   }
-  const normalized = value.trim().toUpperCase();
-  if (normalized === "DENY" || normalized === "SAMEORIGIN") {
+  const normalized = values.map((v) => v.trim().toUpperCase());
+  if (normalized.some((v) => v === "DENY" || v === "SAMEORIGIN")) {
+    const good = values[normalized.findIndex((v) => v === "DENY" || v === "SAMEORIGIN")];
     return finding("frame", "X-Frame-Options / frame-ancestors", "Clickjacking protection", 10,
-      "pass", "info", `Framing is restricted with X-Frame-Options: ${normalized}.`, fix, value);
+      "pass", "info", `Framing is restricted with X-Frame-Options: ${good.trim().toUpperCase()}.`, fix, values.join(", "));
   }
   return finding("frame", "X-Frame-Options / frame-ancestors", "Clickjacking protection", 10,
     "warn", "medium",
-    `Value "${value}" is not DENY or SAMEORIGIN (ALLOW-FROM is obsolete and ignored by modern browsers).`,
-    fix, value);
+    `Value "${values.join(", ")}" is not DENY or SAMEORIGIN (ALLOW-FROM is obsolete and ignored by modern browsers).`,
+    fix, values.join(", "));
 }
 
 function checkReferrerPolicy(headers) {
   const fix = "Referrer-Policy: strict-origin-when-cross-origin";
-  const value = getHeader(headers, "referrer-policy");
-  if (value === undefined) {
+  const values = allValues(headers, "referrer-policy");
+  if (!values.length) {
     return finding("referrer", "Referrer-Policy", "Referrer leakage control", 10,
       "warn", "medium",
       "Missing. Modern browsers default to strict-origin-when-cross-origin, but setting the policy explicitly keeps behaviour predictable across browsers and downgrade scenarios.",
       fix, null);
   }
-  const tokens = value.toLowerCase().split(",").map((t) => t.trim()).filter(Boolean);
-  if (tokens.includes("unsafe-url")) {
+  // Browsers apply the LAST valid policy in the list (and the last
+  // header when several are sent), so only the winning value decides —
+  // an unsafe-url that is later overridden is not a finding.
+  const tokens = values
+    .flatMap((v) => v.toLowerCase().split(",").map((t) => t.trim()))
+    .filter(Boolean);
+  const winning = tokens[tokens.length - 1];
+  if (winning === "unsafe-url") {
     return finding("referrer", "Referrer-Policy", "Referrer leakage control", 10,
       "fail", "high",
       "unsafe-url sends the full URL — including paths and query strings that may contain tokens — to every origin, even over plain HTTP.",
-      fix, value);
+      fix, values.join(", "));
   }
   const strong = ["no-referrer", "same-origin", "strict-origin", "strict-origin-when-cross-origin"];
-  if (tokens.some((t) => strong.includes(t))) {
+  if (strong.includes(winning)) {
     return finding("referrer", "Referrer-Policy", "Referrer leakage control", 10,
-      "pass", "info", "Referrer information is limited to the origin (or withheld) for cross-origin requests.", fix, value);
+      "pass", "info", "Referrer information is limited to the origin (or withheld) for cross-origin requests.", fix, values.join(", "));
   }
   return finding("referrer", "Referrer-Policy", "Referrer leakage control", 10,
     "warn", "medium",
-    `Policy "${value}" can leak full URLs or origins to other sites; prefer strict-origin-when-cross-origin or stricter.`,
-    fix, value);
+    `Policy "${values.join(", ")}" can leak full URLs or origins to other sites; prefer strict-origin-when-cross-origin or stricter.`,
+    fix, values.join(", "));
 }
 
 function checkPermissionsPolicy(headers) {
   const fix = "Permissions-Policy: camera=(), microphone=(), geolocation=()";
-  const value = getHeader(headers, "permissions-policy");
-  if (value === undefined) {
+  const value = joined(headers, "permissions-policy");
+  if (value === null) {
     return finding("permissions", "Permissions-Policy", "Browser feature control", 10,
       "warn", "medium",
       "Missing. Without a Permissions-Policy, embedded content and scripts can request powerful features (camera, microphone, geolocation) under the browser defaults.",
@@ -310,45 +367,47 @@ function checkPermissionsPolicy(headers) {
 
 function checkXssProtection(headers) {
   const fix = "X-XSS-Protection: 0  (rely on a strong Content-Security-Policy instead)";
-  const value = getHeader(headers, "x-xss-protection");
-  if (value === undefined) {
+  const values = allValues(headers, "x-xss-protection");
+  if (!values.length) {
     return finding("xss-protection", "X-XSS-Protection", "Legacy XSS auditor", 5,
       "pass", "info",
       "Not set — fine. The legacy XSS auditor is deprecated and removed from modern browsers; a strong CSP is the replacement. Informational only.",
       fix, null);
   }
-  if (value.trim().startsWith("0")) {
+  if (values.every((v) => v.trim().startsWith("0"))) {
     return finding("xss-protection", "X-XSS-Protection", "Legacy XSS auditor", 5,
-      "pass", "info", "Set to 0, disabling the legacy auditor — the recommended value alongside a CSP.", fix, value);
+      "pass", "info", "Set to 0, disabling the legacy auditor — the recommended value alongside a CSP.", fix, values.join(", "));
   }
   return finding("xss-protection", "X-XSS-Protection", "Legacy XSS auditor", 5,
     "warn", "low",
-    `"${value}" enables the outdated browser XSS auditor, which can itself introduce vulnerabilities and is ignored by modern browsers. Prefer 0 plus a strong CSP.`,
-    fix, value);
+    `"${values.join(", ")}" enables the outdated browser XSS auditor, which can itself introduce vulnerabilities and is ignored by modern browsers. Prefer 0 plus a strong CSP.`,
+    fix, values.join(", "));
 }
 
 function checkVersionDisclosure(headers) {
   const fix = "Remove or genericise the Server header and drop X-Powered-By (e.g. expose_php = Off)";
-  const server = getHeader(headers, "server");
-  const poweredBy = getHeader(headers, "x-powered-by");
+  const servers = allValues(headers, "server");
+  const poweredBy = allValues(headers, "x-powered-by");
   const issues = [];
-  if (poweredBy !== undefined) {
-    issues.push(`X-Powered-By discloses the stack ("${poweredBy}")`);
+  for (const value of poweredBy) {
+    issues.push(`X-Powered-By discloses the stack ("${value}")`);
   }
-  if (server !== undefined && /\d/.test(server)) {
-    issues.push(`Server discloses a version ("${server}")`);
+  for (const server of servers) {
+    if (/\d/.test(server)) {
+      issues.push(`Server discloses a version ("${server}")`);
+    }
   }
   if (issues.length) {
     return finding("disclosure", "Server / X-Powered-By", "Version disclosure", 5,
       "warn", "medium",
       `${issues.join(" and ")}. Version banners hand attackers a shortcut to known CVEs for that exact release.`,
-      fix, joined(headers, "x-powered-by") || server);
+      fix, joined(headers, "x-powered-by") || servers.join(", "));
   }
-  if (server !== undefined) {
+  if (servers.length) {
     return finding("disclosure", "Server / X-Powered-By", "Version disclosure", 5,
       "warn", "low",
-      `Server header ("${server}") names the software without a version. Low risk, but a generic or absent banner reveals less.`,
-      fix, server);
+      `Server header ("${servers.join(", ")}") names the software without a version. Low risk, but a generic or absent banner reveals less.`,
+      fix, servers.join(", "));
   }
   return finding("disclosure", "Server / X-Powered-By", "Version disclosure", 5,
     "pass", "info", "No Server version banner or X-Powered-By header is exposed.", fix, null);
@@ -356,32 +415,34 @@ function checkVersionDisclosure(headers) {
 
 function checkCacheControl(headers) {
   const fix = "Cache-Control: no-store  (for authenticated or otherwise sensitive responses)";
-  const value = getHeader(headers, "cache-control");
-  if (value === undefined) {
+  const values = allValues(headers, "cache-control");
+  if (!values.length) {
     return finding("cache", "Cache-Control", "Sensitive response caching", 5,
       "warn", "low",
       "Missing. Informational: if this response carries sensitive or authenticated data, set Cache-Control: no-store so shared caches and browsers do not retain it.",
       fix, null);
   }
-  const lower = value.toLowerCase();
+  const lower = values.join(", ").toLowerCase();
   if (lower.includes("no-store")) {
     return finding("cache", "Cache-Control", "Sensitive response caching", 5,
-      "pass", "info", "no-store prevents the response from being retained by any cache.", fix, value);
+      "pass", "info", "no-store prevents the response from being retained by any cache.", fix, values.join(", "));
   }
   if (lower.includes("private") || lower.includes("no-cache")) {
     return finding("cache", "Cache-Control", "Sensitive response caching", 5,
-      "pass", "info", "Caching is limited (private/no-cache); use no-store for the most sensitive responses.", fix, value);
+      "warn", "low",
+      "private/no-cache still allows the response to be stored (by the browser, or revalidated and re-stored) — only no-store prevents retention. Downgraded from pass: use no-store for sensitive responses.",
+      fix, values.join(", "));
   }
   if (lower.includes("public")) {
     return finding("cache", "Cache-Control", "Sensitive response caching", 5,
       "warn", "low",
       "Marked public, so shared caches may store this response. Fine for static assets — risky if the response is authenticated or personalised. Informational.",
-      fix, value);
+      fix, values.join(", "));
   }
   return finding("cache", "Cache-Control", "Sensitive response caching", 5,
     "warn", "low",
     "Present without no-store/private/no-cache. Informational: confirm sensitive responses cannot be retained by shared caches.",
-    fix, value);
+    fix, values.join(", "));
 }
 
 function checkCookies(headers) {

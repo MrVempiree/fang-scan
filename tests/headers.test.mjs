@@ -174,6 +174,76 @@ test("Cache-Control missing warns; no-store passes; public warns", () => {
   assert.equal(finding(publicCache, "cache").status, "warn");
 });
 
+test("CSP data:/blob:/http: sources are flagged", () => {
+  const data = auditHeaders("Content-Security-Policy: default-src 'self'; script-src 'self' data:; base-uri 'self'; form-action 'self'");
+  assert.equal(finding(data, "csp").status, "warn");
+  assert.match(finding(data, "csp").explanation, /data:/);
+
+  const blob = auditHeaders("Content-Security-Policy: default-src 'self'; script-src 'self' blob:; base-uri 'self'; form-action 'self'");
+  assert.equal(finding(blob, "csp").status, "warn");
+  assert.match(finding(blob, "csp").explanation, /blob:/);
+
+  const http = auditHeaders("Content-Security-Policy: default-src 'self'; script-src http:; base-uri 'self'; form-action 'self'");
+  assert.equal(finding(http, "csp").status, "warn");
+  assert.match(finding(http, "csp").explanation, /http:/);
+});
+
+test("CSP without base-uri or form-action warns; with both set it passes", () => {
+  const missing = auditHeaders("Content-Security-Policy: default-src 'self'; script-src 'self'");
+  const csp = finding(missing, "csp");
+  assert.equal(csp.status, "warn");
+  assert.match(csp.explanation, /base-uri/);
+  assert.match(csp.explanation, /form-action/);
+
+  const complete = auditHeaders("Content-Security-Policy: default-src 'self'; script-src 'self'; base-uri 'self'; form-action 'self'");
+  assert.equal(finding(complete, "csp").status, "pass");
+});
+
+test("Cache-Control private and no-cache warn instead of passing", () => {
+  const priv = auditHeaders("Cache-Control: private, max-age=0");
+  assert.equal(finding(priv, "cache").status, "warn");
+  assert.match(finding(priv, "cache").explanation, /no-store/);
+
+  const noCache = auditHeaders("Cache-Control: no-cache");
+  assert.equal(finding(noCache, "cache").status, "warn");
+});
+
+test("Referrer-Policy respects the winning (last) value", () => {
+  // unsafe-url followed by a strong value: the strong value wins.
+  const overridden = auditHeaders("Referrer-Policy: unsafe-url, strict-origin");
+  assert.equal(finding(overridden, "referrer").status, "pass");
+
+  // Strong value followed by unsafe-url: unsafe-url wins and is flagged.
+  const winning = auditHeaders("Referrer-Policy: strict-origin, unsafe-url");
+  assert.equal(finding(winning, "referrer").status, "fail");
+  assert.match(finding(winning, "referrer").explanation, /unsafe-url/);
+});
+
+test("duplicate headers are all audited, not just the first", () => {
+  // A strong HSTS must not hide a max-age=0 second copy.
+  const hsts = auditHeaders("Strict-Transport-Security: max-age=31536000; includeSubDomains\nStrict-Transport-Security: max-age=0");
+  assert.equal(finding(hsts, "hsts").status, "fail");
+
+  // A strict first CSP must not hide a permissive second one.
+  const csp = auditHeaders("Content-Security-Policy: default-src 'self'; base-uri 'self'; form-action 'self'\nContent-Security-Policy: default-src * 'unsafe-inline'");
+  assert.equal(finding(csp, "csp").status, "warn");
+  assert.match(finding(csp, "csp").explanation, /unsafe-inline/);
+
+  // A version banner in the second Server value must be caught.
+  const disclosure = auditHeaders("Server: nginx\nServer: Apache/2.4.41");
+  assert.equal(finding(disclosure, "disclosure").status, "warn");
+  assert.match(finding(disclosure, "disclosure").explanation, /Apache\/2\.4\.41/);
+
+  // A nosniff in the second X-Content-Type-Options value still protects.
+  const xcto = auditHeaders("X-Content-Type-Options: garbage\nX-Content-Type-Options: nosniff");
+  assert.equal(finding(xcto, "xcto").status, "pass");
+});
+
+test("CSP frame-ancestors * does not satisfy clickjacking protection", () => {
+  const result = auditHeaders("Content-Security-Policy: default-src 'self'; frame-ancestors *");
+  assert.notEqual(finding(result, "frame").status, "pass");
+});
+
 test("every finding carries a status, explanation and fix", () => {
   const result = auditHeaders(SAMPLE_WEAK);
   assert.equal(result.findings.length, 10);
